@@ -42,6 +42,8 @@ export interface FrameworkOptions {
   providers: IdentityProvider[]; issuer: string; now?: () => number; licenseSeconds?: number; orderTtlSeconds?: number;
   /** Synchronous, fail-closed product policy (for example an application's credential status). */
   accountEnabled?: (accountId: string) => boolean;
+  /** Host-managed release channels. These grant release and device access, without catalog ownership. */
+  additionalReleaseChannels?: Readonly<Record<string, (accountId: string, editionId: string) => boolean>>;
 }
 
 export class Framework {
@@ -54,6 +56,7 @@ export class Framework {
   readonly licenseSeconds: number;
   readonly orderTtlSeconds: number;
   private readonly accountEnabled: (accountId: string) => boolean;
+  private readonly additionalReleaseChannels: ReadonlyMap<string, (accountId: string, editionId: string) => boolean>;
   constructor(options: FrameworkOptions) {
     this.store = options.store; this.catalog = options.catalog; this.signer = options.signer;
     this.providers = new Map(options.providers.map(p => [p.name, p]));
@@ -65,6 +68,9 @@ export class Framework {
     // Existing pending orders receive a full grace period on first upgrade.
     this.store.run("INSERT OR IGNORE INTO order_deadlines SELECT id,?,NULL FROM orders WHERE status='pending'", this.now() + this.orderTtlSeconds * 1000);
     this.accountEnabled = options.accountEnabled ?? (() => true);
+    this.additionalReleaseChannels = new Map(Object.entries(options.additionalReleaseChannels ?? {}));
+    for (const channel of this.additionalReleaseChannels.keys())
+      requireThat(/^[a-z][a-z0-9-]{0,31}$/.test(channel) && channel !== 'stable' && channel !== 'beta', 'INVALID_RELEASE_CHANNEL');
     requireThat(Number.isInteger(this.licenseSeconds) && this.licenseSeconds >= 30 && this.licenseSeconds <= 86400, 'INVALID_LEASE_DURATION');
     for (const row of this.store.all<{ edition_id: string }>('SELECT DISTINCT edition_id FROM entitlements')) {
       requireThat(this.catalog.editions.some(e => e.id === row.edition_id), 'CATALOG_REMOVES_EXISTING_ENTITLEMENT');
@@ -121,6 +127,11 @@ export class Framework {
   }
   private ownsGroup(accountId: string, groupId: string): boolean {
     return this.catalog.editions.some(e => this.groupForEdition(e.id).groupId === groupId && this.owns(accountId, e.id));
+  }
+  private hasDeviceAccess(accountId: string, groupId: string): boolean {
+    return this.ownsGroup(accountId, groupId) || (this.additionalReleaseChannels.size > 0 &&
+      this.catalog.editions.some(edition => this.groupForEdition(edition.id).groupId === groupId &&
+        [...this.additionalReleaseChannels.values()].some(canAccess => canAccess(accountId, edition.id))));
   }
   private credits(accountId: string, groupId: string): number {
     return this.store.get<{ balance: number }>('SELECT balance FROM credits WHERE account_id=? AND group_id=?', accountId, groupId)?.balance ?? 0;
@@ -273,10 +284,12 @@ export class Framework {
       return { editionId, status: owned ? 'already-owned' as const : 'imported' as const };
     });
   }
-  hasReleaseAccess(accountId: string, editionId: string, channel: 'stable' | 'beta'): boolean {
-    return this.isAccountActive(accountId) && this.owns(accountId, editionId) &&
-      (channel === 'stable' || (channel === 'beta' && !!this.store.get(
-        "SELECT 1 FROM entitlement_channels WHERE account_id=? AND edition_id=? AND channel='beta'", accountId, editionId)));
+  hasReleaseAccess(accountId: string, editionId: string, channel: string): boolean {
+    if (!this.isAccountActive(accountId)) return false;
+    if (channel === 'stable' || channel === 'beta')
+      return this.owns(accountId, editionId) && (channel === 'stable' || !!this.store.get(
+        "SELECT 1 FROM entitlement_channels WHERE account_id=? AND edition_id=? AND channel='beta'", accountId, editionId));
+    return this.additionalReleaseChannels.get(channel)?.(accountId, editionId) === true;
   }
   bestUpgradeOffer(accountId: string, editionId: string, channel: 'stable' | 'beta' = 'stable') {
     this.assertAccountActive(accountId);
@@ -513,7 +526,7 @@ export class Framework {
     const binding = this.store.get<Binding>('SELECT * FROM bindings WHERE account_id=? AND group_id=?', accountId, groupId);
     const pending = binding && !!this.store.get('SELECT 1 FROM binding_resets WHERE account_id=? AND group_id=? AND generation=?', accountId, groupId, binding.generation);
     const credits = this.credits(accountId, groupId);
-    const cost = !binding || pending || !this.ownsGroup(accountId, groupId) ? null :
+    const cost = !binding || pending || !this.hasDeviceAccess(accountId, groupId) ? null :
       binding.free_at <= this.now() ? 'free' as const : credits > 0 ? 'credit' as const : null;
     return { state: pending ? 'reset-pending' as const : binding ? 'bound' as const : 'unbound' as const,
       generation: binding?.generation ?? null, freeAt: binding?.free_at ?? null, credits, cost,
@@ -522,7 +535,7 @@ export class Framework {
   resetDevice(accountId: string, groupId: string, expectedGeneration: number, expectedCost: 'free' | 'credit', key: string) {
     requireThat(Number.isSafeInteger(expectedGeneration) && expectedGeneration > 0 && ['free', 'credit'].includes(expectedCost), 'INVALID_RESET_REQUEST');
     return this.command(accountId, 'device.reset', key, { groupId, expectedGeneration, expectedCost }, () => {
-      requireThat(this.ownsGroup(accountId, groupId), 'GROUP_NOT_OWNED', 403);
+      requireThat(this.hasDeviceAccess(accountId, groupId), 'GROUP_NOT_OWNED', 403);
       const state = this.deviceResetStatus(accountId, groupId);
       requireThat(state.state === 'bound' && state.generation === expectedGeneration, 'DEVICE_BINDING_CHANGED', 409);
       requireThat(state.cost, 'REBIND_COOLDOWN', 409);
@@ -551,7 +564,7 @@ export class Framework {
   }
   enrollmentChallenge(accountId: string, groupId: string, publicKey: string, fingerprint: Fingerprint) {
     this.assertAccountActive(accountId);
-    requireThat(this.ownsGroup(accountId, groupId), 'GROUP_NOT_OWNED', 403);
+    requireThat(this.hasDeviceAccess(accountId, groupId), 'GROUP_NOT_OWNED', 403);
     let normalized: ReturnType<typeof normalizeDevicePublicKey>;
     try { normalized = normalizeDevicePublicKey(publicKey); } catch { requireThat(false, 'INVALID_DEVICE_KEY'); }
     return this.challenge(accountId, 'enroll', { groupId, publicKey: normalized.pem, thumbprint: normalized.thumbprint, fingerprint });
@@ -562,7 +575,7 @@ export class Framework {
       requireThat(challenge.account_id === accountId, 'CHALLENGE_NOT_FOUND', 404);
       const payload = JSON.parse(challenge.payload) as { groupId: string; publicKey: string; thumbprint: string; fingerprint: Fingerprint };
       requireThat(verifyDeviceProof(payload.publicKey, challenge.message, signature), 'INVALID_DEVICE_PROOF', 401);
-      requireThat(this.ownsGroup(accountId, payload.groupId), 'GROUP_NOT_OWNED', 403);
+      requireThat(this.hasDeviceAccess(accountId, payload.groupId), 'GROUP_NOT_OWNED', 403);
       const group = this.catalog.groups.find(g => g.id === payload.groupId)!;
       const previous = this.store.get<Binding>('SELECT * FROM bindings WHERE account_id=? AND group_id=?', accountId, group.id);
       const keyOwner = this.store.get<Binding>('SELECT * FROM bindings WHERE group_id=? AND key_thumbprint=?', group.id, payload.thumbprint);
@@ -598,9 +611,9 @@ export class Framework {
     const row = this.store.get<Challenge>('SELECT * FROM challenges WHERE id=?', id);
     requireThat(row && row.kind === kind && row.used_at === null && row.expires_at > this.now(), 'INVALID_CHALLENGE', 401); return row;
   }
-  licenseChallenge(deviceId: string, editionId: string, channel: 'stable' | 'beta' = 'stable') {
+  licenseChallenge(deviceId: string, editionId: string, channel = 'stable') {
     const binding = this.store.get<Binding>('SELECT * FROM bindings WHERE device_id=? AND enabled=1', deviceId);
-    requireThat(binding && this.owns(binding.account_id, editionId), 'LICENSE_UNAVAILABLE', 403);
+    requireThat(binding, 'LICENSE_UNAVAILABLE', 403);
     this.assertAccountActive(binding.account_id);
     requireThat(this.hasReleaseAccess(binding.account_id, editionId, channel), 'LICENSE_UNAVAILABLE', 403);
     requireThat(this.groupForEdition(editionId).groupId === binding.group_id, 'LICENSE_UNAVAILABLE', 403);
@@ -610,10 +623,10 @@ export class Framework {
     return this.store.transaction(() => {
       const challenge = this.loadChallenge(challengeId, 'license');
       this.assertAccountActive(challenge.account_id);
-      const payload = JSON.parse(challenge.payload) as { deviceId: string; editionId: string; channel?: 'stable' | 'beta'; generation: number };
+      const payload = JSON.parse(challenge.payload) as { deviceId: string; editionId: string; channel?: string; generation: number };
       const binding = this.store.get<Binding>('SELECT * FROM bindings WHERE device_id=? AND enabled=1', payload.deviceId);
       requireThat(binding && binding.account_id === challenge.account_id && binding.generation === payload.generation &&
-        this.owns(binding.account_id, payload.editionId) && this.groupForEdition(payload.editionId).groupId === binding.group_id, 'LICENSE_UNAVAILABLE', 403);
+        this.groupForEdition(payload.editionId).groupId === binding.group_id, 'LICENSE_UNAVAILABLE', 403);
       requireThat(verifyDeviceProof(binding.public_key, challenge.message, signature), 'INVALID_DEVICE_PROOF', 401);
       requireThat(this.hasReleaseAccess(binding.account_id, payload.editionId, payload.channel ?? 'stable'), 'LICENSE_UNAVAILABLE', 403);
       const seconds = Math.floor(this.now() / 1000);
@@ -626,9 +639,10 @@ export class Framework {
       return { token, expiresAt: claims.exp * 1000 };
     });
   }
-  reserveDistribution(accountId: string, editionId: string, releaseId: string, key: string) {
-    return this.command(accountId, 'distribution.reserve', key, { editionId, releaseId }, () => {
-      const account = this.account(accountId); requireThat(this.owns(accountId, editionId), 'EDITION_NOT_OWNED', 403);
+  reserveDistribution(accountId: string, editionId: string, releaseId: string, key: string, channel?: string) {
+    return this.command(accountId, 'distribution.reserve', key, { editionId, releaseId, ...(channel ? { channel } : {}) }, () => {
+      const account = this.account(accountId);
+      requireThat(channel ? this.hasReleaseAccess(accountId, editionId, channel) : this.owns(accountId, editionId), 'EDITION_NOT_OWNED', 403);
       const id = randomUUID();
       this.store.run('INSERT INTO distributions VALUES (?,?,?,?,?,NULL,NULL,?,NULL)', id, accountId, editionId,
         releaseId, JSON.stringify({ provider: account.provider, subject: account.subject }), this.now());
@@ -636,13 +650,13 @@ export class Framework {
       return { distributionId: id, marker: `PLK-DISTRIBUTION:${id}` };
     });
   }
-  finalizeDistribution(id: string, artifactSha256: string) {
+  finalizeDistribution(id: string, artifactSha256: string, channel?: string) {
     requireThat(/^[a-f0-9]{64}$/.test(artifactSha256), 'INVALID_ARTIFACT_HASH');
     return this.store.transaction(() => {
       const row = this.store.get<Distribution>('SELECT * FROM distributions WHERE id=?', id);
       requireThat(row, 'DISTRIBUTION_NOT_FOUND', 404);
       this.assertAccountActive(row.account_id);
-      requireThat(this.owns(row.account_id, row.edition_id), 'EDITION_NOT_OWNED', 403);
+      requireThat(channel ? this.hasReleaseAccess(row.account_id, row.edition_id, channel) : this.owns(row.account_id, row.edition_id), 'EDITION_NOT_OWNED', 403);
       if (row.manifest) {
         requireThat(row.artifact_sha256 === artifactSha256, 'DISTRIBUTION_IMMUTABLE', 409);
         return { manifest: row.manifest };

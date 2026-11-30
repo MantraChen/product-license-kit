@@ -53,7 +53,7 @@ export function verifyDeviceProof(pem: string, message: string, signature: strin
 
 export interface LicenseClaims {
   iss: string; aud: string; sub: string; edition: string; device: string;
-  channel: 'stable' | 'beta'; fingerprint: { schema: string; digest: string };
+  channel: string; fingerprint: { schema: string; digest: string };
   keyThumbprint: string; generation: number; ownership: 'perpetual';
   iat: number; nbf: number; exp: number;
 }
