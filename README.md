@@ -112,7 +112,7 @@ docs/             接入、部署、协议、贡献和版本计划
 
 外部 PR 需要贡献者明确接受贡献授权：贡献者保留自己的著作权，同时授权项目维护者使用贡献，包括商业使用及再许可。这不向其他使用者授予商用权。不同意额外贡献授权时，可讨论问题或维护符合许可证要求的非商业分支，无需提交可合并的代码贡献。
 
-Required Notice: Copyright 2026 MantraChen (https://github.com/MantraChen)
+Required Notice: Copyright 2023-2027 MantraChen (https://github.com/MantraChen)
 
 ### Optional Beta channel orders
 
